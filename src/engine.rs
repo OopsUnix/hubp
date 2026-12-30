@@ -98,6 +98,11 @@ pub async fn do_proxy(
         p.handle_response(&mut res_headers, &config);
     }
 
+    // Docker rejects a relative realm (unsupported protocol scheme), so a
+    // realm such as "/token" is made absolute with the scheme and host the
+    // client used to reach this proxy.
+    absolutize_auth_realm(&mut res_headers, &req_headers);
+
     // 6. 处理重定向
     if let Some(location) = res_headers.get(axum::http::header::LOCATION) {
         if let Ok(loc_str) = location.to_str() {
@@ -245,4 +250,126 @@ pub fn check_list(keywords: &[String], list: &[String]) -> bool {
         }
     }
     false
+}
+
+/// Rewrite a relative `realm` in `WWW-Authenticate` into an absolute URL.
+fn absolutize_auth_realm(res_headers: &mut HeaderMap, req_headers: &HeaderMap) {
+    let Some(value) = res_headers.get("www-authenticate").and_then(|v| v.to_str().ok()) else {
+        return;
+    };
+    let Some(host) = req_headers
+        .get(axum::http::header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .filter(|h| !h.is_empty())
+    else {
+        return;
+    };
+    let scheme = req_headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.split(',').next().unwrap_or(s).trim().to_string())
+        .filter(|s| s == "http" || s == "https")
+        .unwrap_or_else(|| {
+            if host.starts_with("localhost") || host.starts_with("127.0.0.1") {
+                "http".to_string()
+            } else {
+                "https".to_string()
+            }
+        });
+    let mut out = value.to_string();
+    let mut changed = false;
+    for quote in ['"', '\''] {
+        let needle = format!("realm={quote}/");
+        if let Some(pos) = out.find(&needle) {
+            let start = pos + needle.len() - 1;
+            out.insert_str(start, &format!("{scheme}://{host}"));
+            changed = true;
+        }
+    }
+    if changed {
+        if let Ok(v) = HeaderValue::from_str(&out) {
+            res_headers.insert("www-authenticate", v);
+        }
+    }
+}
+
+#[cfg(test)]
+mod auth_realm_tests {
+    use super::*;
+
+    fn headers(pairs: &[(&str, &str)]) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        for (k, v) in pairs {
+            h.insert(
+                axum::http::HeaderName::from_bytes(k.as_bytes()).unwrap(),
+                HeaderValue::from_str(v).unwrap(),
+            );
+        }
+        h
+    }
+
+    #[test]
+    fn relative_realm_becomes_absolute_with_forwarded_proto() {
+        let mut res = headers(&[("www-authenticate", r#"Bearer realm="/token",service="registry.docker.io""#)]);
+        let req = headers(&[("host", "mymirror.example.com"), ("x-forwarded-proto", "https")]);
+        absolutize_auth_realm(&mut res, &req);
+        assert_eq!(
+            res.get("www-authenticate").unwrap().to_str().unwrap(),
+            r#"Bearer realm="https://mymirror.example.com/token",service="registry.docker.io""#
+        );
+    }
+
+    #[test]
+    fn absolute_realm_is_left_unchanged() {
+        let original = r#"Bearer realm="https://auth.example.com/token",service="registry.docker.io""#;
+        let mut res = headers(&[("www-authenticate", original)]);
+        let req = headers(&[("host", "mymirror.example.com")]);
+        absolutize_auth_realm(&mut res, &req);
+        assert_eq!(res.get("www-authenticate").unwrap().to_str().unwrap(), original);
+    }
+}
+
+#[cfg(test)]
+mod issue2_tests {
+    use super::*;
+    use crate::core::AppState;
+    use crate::module::docker::DockerProvider;
+    use std::sync::Arc;
+    use tokio::sync::RwLock;
+
+    // Issue #2: a registry mirror behind the proxy answers 401 with a relative
+    // realm="/token"; Docker then fails with `unsupported protocol scheme ""`.
+    #[tokio::test]
+    async fn docker_relative_auth_realm_is_returned_absolute() {
+        let upstream = axum::Router::new().fallback(|| async {
+            (
+                StatusCode::UNAUTHORIZED,
+                [(axum::http::header::WWW_AUTHENTICATE, "Bearer realm=\"/token\",service=\"registry.docker.io\"")],
+                "",
+            )
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+
+        let state = Arc::new(AppState {
+            config: RwLock::new(crate::core::Config::default()),
+            ip_requests: dashmap::DashMap::new(),
+            http_client: RwLock::new(reqwest::Client::new()),
+            providers: vec![Arc::new(DockerProvider::new())],
+            token_cache: dashmap::DashMap::new(),
+            manifest_cache: dashmap::DashMap::new(),
+            geoip_reader: RwLock::new(None),
+        });
+        let req = Request::builder()
+            .uri("/v2/")
+            .header("host", "mymirror.example.com")
+            .header("x-forwarded-proto", "https")
+            .body(Body::empty())
+            .unwrap();
+        let provider: Arc<dyn crate::core::ProxyProvider> = Arc::new(DockerProvider::new());
+        let resp = do_proxy(state, req, format!("http://{addr}/v2/"), 0, Some(provider)).await;
+        let got = resp.headers().get("www-authenticate").unwrap().to_str().unwrap().to_string();
+        assert_eq!(got, "Bearer realm=\"https://mymirror.example.com/token\",service=\"registry.docker.io\"");
+    }
 }
